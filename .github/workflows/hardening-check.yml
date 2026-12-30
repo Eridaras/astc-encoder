@@ -1,0 +1,85 @@
+name: hardening check
+on: {push: {branches: [hardening-check]}}
+permissions: {contents: read}
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        cxx: [clang++, g++]
+    runs-on: ${{ matrix.os }}
+    env: {CXX: "${{ matrix.cxx }}"}
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with: {submodules: true, fetch-depth: 0}
+      - name: Build original and hardened
+        run: |
+          git worktree add ../base HEAD~3
+          cp -R Source/GoogleTest/. ../base/Source/GoogleTest/ && rm -f ../base/Source/GoogleTest/.git
+          if [ "$(uname -m)" = x86_64 ]; then isa="-DASTCENC_ISA_AVX2=ON -DASTCENC_ISA_SSE41=ON -DASTCENC_ISA_NONE=ON"; else isa="-DASTCENC_ISA_NEON=ON -DASTCENC_ISA_NONE=ON"; fi
+          cmake -S ../base -B ../b-base -DCMAKE_BUILD_TYPE=Release $isa -DASTCENC_UNITTEST=ON
+          cmake -S . -B b-new -DCMAKE_BUILD_TYPE=Release $isa -DASTCENC_UNITTEST=ON
+          cmake --build ../b-base -j4
+          cmake --build b-new -j4
+      - name: Protections
+        run: |
+          for b in ../b-base/Source/astcenc-* b-new/Source/astcenc-*; do
+            [ -x "$b" ] && [ -f "$b" ] || continue
+            now=$(readelf -dW $b | grep -cE 'BIND_NOW|FLAGS.*NOW' || true)
+            canary=$(readelf -sW $b | grep -c __stack_chk_fail || true)
+            chk=$(readelf -sW $b | grep -oE '__[a-z]+_chk@' | sort -u | tr '\n' ' ' || true)
+            echo "$b now=$now canary=$canary chk=$chk"
+            case $b in b-new/*) [ $now -gt 0 ] && [ $canary -gt 0 ] && [ -n "$chk" ] ;; esac
+          done
+      - name: Unit and image tests
+        run: |
+          (cd b-new && ctest --output-on-failure)
+          for t in b-new/Source/astc_test_image-*; do ./$t --hide-passing --test-set Small --repeats 0; done
+      - name: Identical output and timing
+        run: |
+          cat > ../cmp.py <<'PY'
+          import subprocess,time,statistics,glob,hashlib,os
+          imgs=sorted(glob.glob('Test/Images/Small/LDR-*/*.png'))
+          isa='avx2' if os.uname().machine=='x86_64' else 'neon'
+          tool={'base':f'../b-base/Source/astcenc-{isa}','new':f'b-new/Source/astcenc-{isa}'}
+          def run(t,a):
+              s=time.perf_counter(); subprocess.run([tool[t]]+a,check=True,stdout=subprocess.DEVNULL); return time.perf_counter()-s
+          for img in imgs:
+              for blk in ('4x4','6x6'):
+                  h=[]
+                  for t in tool:
+                      run(t,['-cl',img,f'/tmp/{t}.astc',blk,'-medium']); run(t,['-dl',f'/tmp/{t}.astc',f'/tmp/{t}.png'])
+                      h.append(tuple(hashlib.sha256(open(f'/tmp/{t}.{e}','rb').read()).hexdigest() for e in ('astc','png')))
+                  assert h[0]==h[1],(img,blk)
+          print('identical outputs:',len(imgs)*2,'cases')
+          for q in ('-medium','-thorough'):
+              r={'base':[],'new':[]}
+              for n in range(15):
+                  for t in (('base','new') if n%2==0 else ('new','base')):
+                      r[t].append(sum(run(t,['-cl',i,'/tmp/o.astc','6x6',q,'-j','1']) for i in imgs[:4]))
+              b,w=(statistics.median(r[k]) for k in ('base','new'))
+              print(f'{q} base={b:.3f}s new={w:.3f}s diff={(w/b-1)*100:+.2f}%')
+          PY
+          python3 -I ../cmp.py
+      - name: Debug and sanitizer builds still work
+        run: |
+          cmake -S . -B b-dbg -DCMAKE_BUILD_TYPE=Debug -DASTCENC_ISA_NONE=ON && cmake --build b-dbg -j4
+          cmake -S . -B b-asan -DCMAKE_BUILD_TYPE=Release -DASTCENC_ISA_NONE=ON -DASTCENC_ASAN=ON && cmake --build b-asan -j4
+          cmake -S . -B b-shared -DCMAKE_BUILD_TYPE=Release -DASTCENC_ISA_NONE=ON -DASTCENC_SHAREDLIB=ON && cmake --build b-shared -j4
+      - name: PIE, PIC and option OFF
+        run: |
+          for b in b-new/Source/astcenc-* b-new/Source/UnitTest/astc_test_*; do
+            [ -x "$b" ] && [ -f "$b" ] || continue
+            readelf -h $b | grep -q 'DYN' && echo "$b PIE"
+          done
+          isa="-DASTCENC_ISA_NONE=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+          for v in ON OFF; do
+            cmake -S . -B b-$v $isa -DASTCENC_HARDENING=$v -DASTCENC_SHAREDLIB=ON && cmake --build b-$v -j4
+          done
+          cmake -S ../base -B b-orig $isa -DASTCENC_SHAREDLIB=ON && cmake --build b-orig -j4
+          norm() { grep '"command"' $1/compile_commands.json | sed -E "s#$(dirname $PWD)/base#SRC#g; s#$PWD/b-[A-Za-z]+#BUILD#g; s#$PWD#SRC#g" | sort; }
+          diff <(norm b-orig) <(norm b-OFF) && echo "OFF: compile commands identical to original"
+          total=$(norm b-ON | wc -l); pic=$(norm b-ON | grep -cE ' -fPI[CE] '); echo "ON: $pic of $total commands use PIC/PIE"; [ $pic = $total ]
+          norm b-ON | grep -q fstack-protector-strong
+          diff <(grep -rh . b-orig/Source/CMakeFiles/*/link.txt | sed -E 's#[^ ]*/##g' | sort) <(grep -rh . b-OFF/Source/CMakeFiles/*/link.txt | sed -E 's#[^ ]*/##g' | sort) && echo "OFF: link commands identical to original"
